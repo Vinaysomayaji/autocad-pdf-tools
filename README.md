@@ -72,7 +72,7 @@ If there is no `PAGES` folder, the pages are saved next to the drawing. If there
 6. **Ribbon button (optional):**
    - Type `CUILOAD` → **Browse…** → `PDFTOOLS.cuix` → **Load** → **Close**.
    - A **PDF Tools** tab with the **AUTO PDF** button appears.
-7. **Restart AutoCAD.** The command line shows `PLOTFRAMES v20 loaded` and `SHEETNUM v3 loaded`.
+7. **Restart AutoCAD.** The command line shows `PLOTFRAMES v23 loaded` and `SHEETNUM v3 loaded`.
 
 ## Use
 

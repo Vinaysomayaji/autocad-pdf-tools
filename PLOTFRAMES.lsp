@@ -1,4 +1,4 @@
-;;; PLOTFRAMES v20 - plot every sheet border in Model space to its own PDF, in one go,
+;;; PLOTFRAMES v23 - plot every sheet border in Model space to its own PDF, in one go,
 ;;; then merge them into one PDF named after the drawing.
 ;;; Commands:
 ;;;   AUTOPDF       plot the chosen sheets to PAGES\1.pdf ... and merge into PDF\<drawing>.pdf
@@ -25,10 +25,14 @@
 ;;; a sheet is accepted when at least 3 of its 4 border edges are found.
 ;;; v20: a sheet frame can be ANY of these, mixed in one drawing:
 ;;;   loose LINEs, LWPOLYLINEs / RECTANGs, old-style 2D/3D POLYLINEs, or a title-block BLOCK
-;;;   (with attributes, nested blocks too). Lines inside blocks are read from
-;;;   temporary copies that are deleted again - the blocks themselves are never changed.
-;;;   A block that can't be read that way (xref, "Allow exploding" off) still counts when its
-;;;   outline is the same size as the clicked sheet.
+;;;   (with attributes, nested blocks too).
+;;;   A block that can't be read (xref) still counts when its outline is the same size as the sheet.
+;;; v21: much faster on big drawings - the lines inside blocks are read straight from the block
+;;;   definition (once per block name) instead of exploding every block into temporary copies.
+;;; v22: faster again on drawings with big blocks - only the LONG lines inside blocks (possible
+;;;   sheet borders) are kept and moved into place; all the short wiring/text lines are skipped.
+;;; v23: short loose lines are skipped too, and the command line shows how long finding the
+;;;   sheets took (lines, blocks, seconds) so a slow drawing can be diagnosed.
 
 (vl-load-com)
 
@@ -69,38 +73,97 @@
         (setq segs (cons (list (car pts) (cadr pts)) segs) pts (cdr pts)))))
   segs)
 
-;; segments of the lines/polylines inside a block reference o (nested blocks too), in world
-;; coordinates: the block is exploded into temporary copies, read, and the copies deleted again
-;; (the block itself is not changed)
-(defun pf:blksegs (o / v objs segs nm)
-  (setq segs nil v (vl-catch-all-apply 'vla-Explode (list o)))
-  (if (not (vl-catch-all-error-p v))
-    (setq objs (vl-catch-all-apply 'vlax-safearray->list (list (vlax-variant-value v)))))
-  (if (and objs (not (vl-catch-all-error-p objs)))
-    (foreach x objs
-      (setq nm (vla-get-ObjectName x))
-      (cond
-        ((= nm "AcDbBlockReference") (setq segs (append (pf:blksegs x) segs)))
-        ((member nm '("AcDbLine" "AcDbPolyline" "AcDb2dPolyline" "AcDb3dPolyline"))
-         (setq segs (append (pf:entsegs (vlax-vla-object->ename x)) segs))))
-      (vl-catch-all-apply 'vla-Delete (list x))))
-  segs)
+;; ---- reading the lines inside blocks (no exploding: read once per block definition) ----
+;; transform of an INSERT (entget list ed): (insX insY scaleX scaleY cos sin baseX baseY)
+(defun pf:insxf (ed / blk r)
+  (setq blk (tblsearch "BLOCK" (cdr (assoc 2 ed)))
+        r (cond ((cdr (assoc 50 ed))) (0.0)))
+  (list (car (cdr (assoc 10 ed))) (cadr (cdr (assoc 10 ed)))
+        (cond ((cdr (assoc 41 ed))) (1.0)) (cond ((cdr (assoc 42 ed))) (1.0))
+        (cos r) (sin r)
+        (if blk (car (cdr (assoc 10 blk))) 0.0) (if blk (cadr (cdr (assoc 10 blk))) 0.0)))
 
-;; all straight segments in Model space: loose LINEs / LWPOLYLINEs / POLYLINEs, plus the ones inside
-;; any block (title-block frame) that is at least about as wide or as tall as the sheet (w x h)
-(defun pf:segs (w h / ss i segs o mn mx)
+;; block point p -> outer coordinates with transform x
+(defun pf:xpt (p x / dx dy)
+  (setq dx (* (- (car p) (nth 6 x)) (nth 2 x))
+        dy (* (- (cadr p) (nth 7 x)) (nth 3 x)))
+  (list (+ (car x) (- (* dx (nth 4 x)) (* dy (nth 5 x))))
+        (+ (cadr x) (* dx (nth 5 x)) (* dy (nth 4 x)))))
+
+(defun pf:xsegs (segs x)
+  (mapcar (function (lambda (sg) (list (pf:xpt (car sg) x) (pf:xpt (cadr sg) x)))) segs))
+
+;; grow extents ext (x0 y0 x1 y1, or nil) by point q
+(defun pf:extadd (ext q)
+  (if ext
+    (list (min (car ext) (car q)) (min (cadr ext) (cadr q))
+          (max (caddr ext) (car q)) (max (cadddr ext) (cadr q)))
+    (list (car q) (cadr q) (car q) (cadr q))))
+
+;; block definition nm -> (long-segments-in-block-coordinates extents xref-flag), cached per run.
+;; Only lines at least pf:*lmin* long are kept (a sheet border is long; wiring and text are not).
+(setq pf:*defcache* nil pf:*lmin* 0.0)
+(defun pf:blkdef (nm depth / key hit blk e ed segs ext xr d x q ne)
+  (setq key (strcase nm))
+  (cond
+    ((setq hit (assoc key pf:*defcache*)) (cdr hit))
+    ((> depth 8) (list nil nil nil))
+    (T
+     (setq blk (tblsearch "BLOCK" nm) segs nil ext nil xr nil)
+     (cond
+       ((null blk))
+       ((= 4 (logand 4 (cdr (assoc 70 blk)))) (setq xr T))          ; xref: can't be read here
+       (T
+        (setq e (cdr (assoc -2 blk)))                                ; first object in the block
+        (while e
+          (setq ed (entget e))
+          (if (= (cdr (assoc 0 ed)) "INSERT")                        ; nested block
+            (progn
+              (setq d (pf:blkdef (cdr (assoc 2 ed)) (1+ depth)) x (pf:insxf ed))
+              (if (car d) (setq segs (append (pf:xsegs (car d) x) segs)))
+              (if (setq ne (cadr d))
+                (foreach q (list (list (car ne) (cadr ne)) (list (caddr ne) (cadr ne))
+                                 (list (car ne) (cadddr ne)) (list (caddr ne) (cadddr ne)))
+                  (setq ext (pf:extadd ext (pf:xpt q x))))))
+            (foreach sg (pf:entsegs e)
+              (setq ext (pf:extadd (pf:extadd ext (car sg)) (cadr sg)))
+              (if (>= (distance (car sg) (cadr sg)) pf:*lmin*) (setq segs (cons sg segs)))))
+          (setq e (entnext e)))))
+     (setq hit (list segs ext xr))
+     (setq pf:*defcache* (cons (cons key hit) pf:*defcache*))
+     hit)))
+
+;; T when a block with extents ext and transform x is about as wide or tall as the sheet (w x h)
+(defun pf:big (ext x w h / a b r)
+  (setq a (abs (* (- (caddr ext) (car ext)) (nth 2 x)))
+        b (abs (* (- (cadddr ext) (cadr ext)) (nth 3 x))))
+  (if (< (abs (nth 4 x)) 0.1) (setq r a a b b r))                    ; turned 90 degrees
+  (or (>= a (* 0.98 w)) (>= b (* 0.98 h))))
+
+;; all straight segments in Model space: loose LINEs / LWPOLYLINEs / POLYLINEs, plus the long ones
+;; inside any block (title-block frame) that is at least about as wide or as tall as the sheet (w x h).
+;; Big blocks and xrefs are also remembered in pf:*bigins* for the outline-size check.
+(setq pf:*bigins* nil)
+(defun pf:segs (w h / ss i segs e ed d x)
+  (setq pf:*defcache* nil pf:*bigins* nil pf:*lmin* (* 0.3 (min w h)))
   (setq ss (ssget "_X" '((0 . "LINE,LWPOLYLINE,POLYLINE") (410 . "Model"))) i 0 segs nil)
+  (setq pf:*nlines* (if ss (sslength ss) 0))
   (if ss
     (repeat (sslength ss)
-      (setq segs (append (pf:entsegs (ssname ss i)) segs) i (1+ i))))
+      (foreach sg (pf:entsegs (ssname ss i))
+        (if (>= (distance (car sg) (cadr sg)) pf:*lmin*) (setq segs (cons sg segs))))
+      (setq i (1+ i))))
   (setq ss (ssget "_X" '((0 . "INSERT") (410 . "Model"))) i 0)
+  (setq pf:*nins* (if ss (sslength ss) 0))
   (if ss
     (repeat (sslength ss)
-      (setq o (vlax-ename->vla-object (ssname ss i)) i (1+ i))
-      (if (and (not (vl-catch-all-error-p (vl-catch-all-apply 'vla-GetBoundingBox (list o 'mn 'mx))))
-               (setq mn (vlax-safearray->list mn) mx (vlax-safearray->list mx))
-               (or (>= (- (car mx) (car mn)) (* 0.98 w)) (>= (- (cadr mx) (cadr mn)) (* 0.98 h))))
-        (setq segs (append (pf:blksegs o) segs)))))
+      (setq e (ssname ss i) i (1+ i) ed (entget e)
+            d (pf:blkdef (cdr (assoc 2 ed)) 0) x (pf:insxf ed))
+      (cond
+        ((caddr d) (setq pf:*bigins* (cons e pf:*bigins*)))
+        ((and (cadr d) (pf:big (cadr d) x w h))
+         (setq pf:*bigins* (cons e pf:*bigins*))
+         (if (car d) (setq segs (append (pf:xsegs (car d) x) segs)))))))
   segs)
 
 ;; find qpdf.exe: the QPDF setting, the AutoCAD search path, or any qpdf* folder
@@ -230,7 +293,7 @@
 
 (defun pf:run (CUST / PAPER CTB ROT oldosm oldcmd p1 p2 x0 y0 w h tol segs hs vs s a b cand lst n f
                        base doc lay plt oldbg cnt c pg ex proj pdfdir merged qp files cmd ws rc QPDF pad lk skipped failed still go k
-                       ss i o mn mx)
+                       ss i o mn mx t0)
   ;; ---- settings -----------------------------------------------------------
   (setq PAPER "ISO full bleed A4 (297.00 x 210.00 MM)") ; A3: "ISO full bleed A3 (420.00 x 297.00 MM)"
   (setq CTB   "acad.ctb")                                ; black & white: "monochrome.ctb"
@@ -247,6 +310,8 @@
             w (abs (- (car p2) (car p1))) h (abs (- (cadr p2) (cadr p1)))
             tol (* 0.01 w))
       ;; horizontal segments as long as the sheet is wide, vertical ones as tall as it is high
+      (princ "\nLooking for sheets ...")
+      (setq t0 (getvar "MILLISECS"))
       (setq segs (pf:segs w h) hs nil vs nil)
       (foreach s segs
         (setq a (car s) b (cadr s))
@@ -282,19 +347,17 @@
                         (cond (rt (car rt)) (bt (+ (car bt) (caddr bt))) (tp (+ (car tp) (caddr tp))) (T (+ (car c) w)))
                         (cond (tp (cadr tp)) (lf (+ (cadr lf) (caddr lf))) (rt (+ (cadr rt) (caddr rt))) (T (+ (cadr c) h))))))
                 lst))
-      ;; also block frames that could not be read line by line (xref, "Allow exploding" off):
-      ;; any block in Model space whose outline is the same size as the clicked sheet
-      (setq ss (ssget "_X" '((0 . "INSERT") (410 . "Model"))) i 0)
-      (if ss
-        (repeat (sslength ss)
-          (setq o (vlax-ename->vla-object (ssname ss i)) i (1+ i))
+      ;; also block frames that could not be read line by line (xref):
+      ;; a big block whose outline is the same size as the clicked sheet
+      (foreach e pf:*bigins*
+          (setq o (vlax-ename->vla-object e))
           (if (not (vl-catch-all-error-p (vl-catch-all-apply 'vla-GetBoundingBox (list o 'mn 'mx))))
             (progn
               (setq mn (vlax-safearray->list mn) mx (vlax-safearray->list mx))
               (if (and (equal (- (car mx) (car mn)) w tol)
                        (equal (- (cadr mx) (cadr mn)) h tol)
                        (not (pf:near mn lst tol)))
-                (setq lst (cons (list (car mn) (cadr mn) (car mx) (cadr mx)) lst)))))))
+                (setq lst (cons (list (car mn) (cadr mn) (car mx) (cadr mx)) lst))))))
       (setq lst (vl-sort lst
                   (function (lambda (p q)
                     (if (equal (cadr p) (cadr q) (* 0.5 h))
@@ -302,6 +365,9 @@
                       (> (cadr p) (cadr q)))))))
       (princ (strcat "\nSheet size " (rtos w 2 0) " x " (rtos h 2 0) ".  Found "
                      (itoa (length lst)) " sheets in the whole drawing."))
+      (princ (strcat "\n(Read " (itoa pf:*nlines*) " lines/polylines and " (itoa pf:*nins*) " blocks ("
+                     (itoa (length pf:*defcache*)) " kinds, " (itoa (length pf:*bigins*)) " sheet-sized) in "
+                     (rtos (/ (- (getvar "MILLISECS") t0) 1000.0) 2 1) " s)"))
       ;; keep only the sheets inside a window the user drags around them
       (setq a (getpoint "\nNow drag a window around the sheets you want to plot - first corner (Enter = all): "))
       (if a
@@ -449,5 +515,5 @@
          (setq files nil)))
      (if files (pf:merge files merged QPDF) (princ "\nStopped."))))
   (princ))
-(princ "\nPLOTFRAMES v20 loaded (line, polyline and block frames). AUTOPDF / PDFMERGE = normal set.  PDFCUST / PDFCUSTMERGE = customer copy.  PDFVER / PDFVERMERGE = any named version.")
+(princ "\nPLOTFRAMES v23 loaded (line, polyline and block frames). AUTOPDF / PDFMERGE = normal set.  PDFCUST / PDFCUSTMERGE = customer copy.  PDFVER / PDFVERMERGE = any named version.")
 (princ)
